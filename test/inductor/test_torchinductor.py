@@ -8264,7 +8264,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             (torch.randn([64]),),
         )
 
-
     def test_hardtanh_backward_low_precision_boundary(self):
         # hardtanh_backward must compare in opmath (fp32) like the eager kernel.
         # bf16(0.7) rounds to 0.69921875, so an input at that value is inside
