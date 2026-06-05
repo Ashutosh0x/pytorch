@@ -587,6 +587,15 @@ class AOTInductorModelContainer {
     // constant as we walk.
     size_t main_blob_idx = 0;
     size_t aux_cpu_blob_idx = 0;
+#ifdef USE_CUDA
+    // Opt-in pinned async staging pool for the delta-update H2D copies below.
+    // nullptr (default / on allocation failure) keeps the throttled path.
+    auto _staging_pool = tryMakeConstantsStagingPool();
+    // Source memory type is uniform across one update, so the pageable-host
+    // determination (cudaPointerGetAttributes has per-call overhead) is computed
+    // once on the first staged constant and reused.
+    std::optional<bool> _src_pageable_host;
+#endif
     for (size_t idx = 0; idx < num_constants; idx++) {
       if (models_[0]->constant_from_folded(static_cast<int64_t>(idx))) {
         continue;
@@ -689,11 +698,38 @@ class AOTInductorModelContainer {
         offset = constants_internal_offset_[this_main_idx] /
             aoti_torch_dtype_element_size(dtype);
 #elif USE_CUDA
-        aoti_cuda_memcpy_throttled(
-            internal_constants_ptr,
-            user_constant_ptr,
-            static_cast<size_t>(constant_size),
-            cudaMemcpyDefault);
+        // Pinned-async staging only helps for pageable host sources (which
+        // trigger CUDA/HIP's device-wide implicit sync) and is only safe for
+        // them, since copyH2DViaStage CPU-reads the source. Device / pinned
+        // sources use the synchronous throttled copy, which serializes with
+        // prior device work on the source; the pool's private stream would not.
+        bool _use_staging = false;
+        if (_staging_pool != nullptr) {
+          if (!_src_pageable_host.has_value()) {
+            cudaPointerAttributes _attrs{};
+            cudaError_t _prc =
+                cudaPointerGetAttributes(&_attrs, user_constant_ptr);
+            if (_prc != cudaSuccess) {
+              (void)cudaGetLastError();
+              _src_pageable_host = true;
+            } else {
+              _src_pageable_host = (_attrs.type == cudaMemoryTypeUnregistered);
+            }
+          }
+          _use_staging = *_src_pageable_host;
+        }
+        if (_use_staging) {
+          _staging_pool->copyH2DViaStage(
+              internal_constants_ptr,
+              user_constant_ptr,
+              static_cast<size_t>(constant_size));
+        } else {
+          aoti_cuda_memcpy_throttled(
+              internal_constants_ptr,
+              user_constant_ptr,
+              static_cast<size_t>(constant_size),
+              cudaMemcpyDefault);
+        }
 #else
         memcpy(internal_constants_ptr, user_constant_ptr, constant_size);
 #endif
@@ -718,6 +754,11 @@ class AOTInductorModelContainer {
       target.map->insert_or_assign(
           constant_name, RAIIAtenTensorHandle(tensor_handle));
     }
+#ifdef USE_CUDA
+    // Synchronize the staging stream and release the pinned buffers before the
+    // updated constants are observed by callers.
+    _staging_pool.reset();
+#endif
     target.update_array(models_[0].get());
   }
 
